@@ -6,6 +6,8 @@ SNP BERT Dataset
 - Returns haplotype, snp-in-hap, and chromosome positional IDs
 """
 
+import math
+
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
@@ -258,6 +260,137 @@ class SNPBertInferenceDataset(Dataset):
             "chr_ids":      torch.from_numpy(chr_arr).long(),
             "chunk_idx":    chunk_idx,
             "sample_idx":   row,
+        }
+
+
+# ============================================================
+# Chromosome-aware inference dataset — evenly-overlapping chunks, no padding
+# ============================================================
+
+class SNPBertChrInferenceDataset(Dataset):
+    """
+    Per-chromosome chunking for sub-representation extraction.
+
+    For each chromosome 1..22, the SNPs are split into
+    ⌈n_snps_chr / chunk_size⌉ chunks of EXACTLY `chunk_size` SNPs. To avoid
+    padding the tail, chunks are placed at evenly-spaced starts so consecutive
+    chunks overlap by a constant amount; the first chunk starts at the first
+    SNP of the chromosome and the last chunk ends at the last SNP. With the
+    project's SNP layout (583,854 SNPs, 8,192 chunk size), this produces
+    n_chunks_per_patient = 82.
+
+    No masking is applied — outputs are meant for forward-pass-only inference
+    where the [CLS] hidden state is taken as the chunk representation.
+
+    __getitem__ returns one (sample, chunk) pair so that each call drives a
+    single transformer forward. Use DataLoader(shuffle=False) to keep writes
+    to a pre-allocated output array deterministic.
+    """
+
+    def __init__(
+        self,
+        geno_path: str,
+        geno_shape: tuple,
+        sample_indices: np.ndarray,
+        haplotype_ids: np.ndarray,
+        snp_pos_ids: np.ndarray,
+        chr_ids: np.ndarray,
+        chunk_size: int = 8192,
+    ):
+        self.geno_path     = geno_path
+        self.geno_shape    = geno_shape
+        self.sample_indices = sample_indices
+        self.chunk_size    = chunk_size
+
+        self.haplotype_ids = haplotype_ids.astype(np.int32)
+        self.snp_pos_ids   = snp_pos_ids.astype(np.int32)
+        self.chr_ids       = chr_ids.astype(np.int32)
+        self.n_snps        = geno_shape[1]
+
+        # Build chunk plan once. Each entry holds the absolute SNP indices
+        # (length = chunk_size) into the full-genome arrays for one chunk.
+        self.chunk_plan = self._build_chunk_plan(self.chr_ids, chunk_size)
+        self.n_chunks_per_patient = len(self.chunk_plan)
+
+        # Stack absolute indices into a (n_chunks, chunk_size) int32 array for
+        # fast per-chunk fancy indexing into geno / metadata arrays.
+        self._abs_indices = np.stack(
+            [p["abs_indices"] for p in self.chunk_plan], axis=0
+        ).astype(np.int64)
+
+        self._geno = None
+
+    @staticmethod
+    def _build_chunk_plan(chr_ids: np.ndarray, chunk_size: int) -> list:
+        """
+        Returns a list of dicts (one per chunk):
+            { "chr": int, "abs_indices": np.ndarray of shape (chunk_size,) }
+        Chunks are ordered by chromosome (1..22), then by start position.
+        Within each chromosome, n_chunks = ⌈n_snps / chunk_size⌉; chunks are
+        placed at starts evenly spaced over [0, n_snps − chunk_size] so the
+        union of chunk windows covers the whole chromosome with no padding.
+        """
+        plan = []
+        for c in range(1, 23):
+            positions = np.where(chr_ids == c)[0]
+            n = positions.size
+            if n == 0:
+                continue
+            if n < chunk_size:
+                raise ValueError(
+                    f"chromosome {c} has only {n} SNPs, fewer than "
+                    f"chunk_size={chunk_size}; overlap-without-padding requires "
+                    f"n_snps_chr ≥ chunk_size."
+                )
+            n_chunks = math.ceil(n / chunk_size)
+            if n_chunks == 1:
+                starts = [0]
+            else:
+                stride = (n - chunk_size) / (n_chunks - 1)
+                starts = [int(round(i * stride)) for i in range(n_chunks)]
+            for s in starts:
+                plan.append({
+                    "chr":         c,
+                    "abs_indices": positions[s : s + chunk_size],
+                })
+        return plan
+
+    def _open_geno(self):
+        if self._geno is None:
+            self._geno = np.memmap(
+                self.geno_path, dtype=np.uint8, mode="r", shape=self.geno_shape
+            )
+
+    def __len__(self) -> int:
+        return len(self.sample_indices) * self.n_chunks_per_patient
+
+    def __getitem__(self, idx: int) -> dict:
+        self._open_geno()
+        sample_pos = idx // self.n_chunks_per_patient
+        chunk_idx  = idx %  self.n_chunks_per_patient
+
+        abs_idx = self._abs_indices[chunk_idx]
+        row     = int(self.sample_indices[sample_pos])
+
+        geno    = self._geno[row, abs_idx].astype(np.int64)
+        hap_ids = self.haplotype_ids[abs_idx].astype(np.int64)
+        pos_ids = self.snp_pos_ids[abs_idx].astype(np.int64)
+        chr_arr = self.chr_ids[abs_idx].astype(np.int64)
+
+        # Prepend [CLS]; positional fields use the reserved 0 slot.
+        geno    = np.concatenate([[CLS_TOKEN], geno])
+        hap_ids = np.concatenate([[0], hap_ids])
+        pos_ids = np.concatenate([[0], pos_ids])
+        chr_arr = np.concatenate([[0], chr_arr])
+
+        return {
+            "input_ids":     torch.from_numpy(geno).long(),
+            "haplotype_ids": torch.from_numpy(hap_ids).long(),
+            "snp_pos_ids":   torch.from_numpy(pos_ids).long(),
+            "chr_ids":       torch.from_numpy(chr_arr).long(),
+            "sample_pos":    sample_pos,
+            "chunk_idx":     chunk_idx,
+            "sample_idx":    row,
         }
 
 
